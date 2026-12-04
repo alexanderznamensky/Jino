@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -43,19 +43,28 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
-    data = coordinator.data
+    known_domains: set[str] = set()
+    known_accounts: set[int] = set()
+    async_add_entities([JinoBalanceSensor(coordinator, entry)])
 
-    entities: list[SensorEntity] = [JinoBalanceSensor(coordinator, entry)]
-    entities.extend(
-        JinoDomainSensor(coordinator, entry, domain_info)
-        for domain_info in data.get("jino", {}).get("domains", [])
-    )
-    entities.extend(
-        NightscoutSensor(coordinator, entry, account_info, index)
-        for index, account_info in enumerate(data.get("nightscout_easy", []))
-    )
+    @callback
+    def discover_entities() -> None:
+        data = coordinator.data or {}
+        entities: list[SensorEntity] = []
+        for domain_info in data.get("jino", {}).get("domains", []):
+            name = domain_info.get("domain")
+            if name and name not in known_domains:
+                known_domains.add(name)
+                entities.append(JinoDomainSensor(coordinator, entry, domain_info))
+        for index, account_info in enumerate(data.get("nightscout_easy", [])):
+            if account_info and index not in known_accounts:
+                known_accounts.add(index)
+                entities.append(NightscoutSensor(coordinator, entry, account_info, index))
+        if entities:
+            async_add_entities(entities)
 
-    async_add_entities(entities)
+    entry.async_on_unload(coordinator.async_add_listener(discover_entities))
+    discover_entities()
 
 
 class BaseBillingEntity(CoordinatorEntity, SensorEntity):
@@ -84,6 +93,10 @@ class JinoBalanceSensor(BaseBillingEntity):
             manufacturer=MANUFACTURER,
             model=INTEGRATION_NAME,
         )
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.data.get("jino_available", False)
 
     @property
     def native_value(self):
@@ -140,7 +153,9 @@ class JinoDomainSensor(BaseBillingEntity):
 
     @property
     def available(self) -> bool:
-        return bool(self._domain_data()) and super().available
+        return (super().available
+                and self.coordinator.data.get("jino_available", False)
+                and bool(self._domain_data()))
 
     @property
     def native_value(self):
@@ -191,7 +206,9 @@ class NightscoutSensor(BaseBillingEntity):
 
     @property
     def available(self) -> bool:
-        return bool(self._account_data()) and super().available
+        flags = self.coordinator.data.get("nightscout_available", [])
+        return (super().available and self._index < len(flags)
+                and flags[self._index] and bool(self._account_data()))
 
     @property
     def native_value(self):

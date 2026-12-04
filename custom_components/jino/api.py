@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
+from bs4 import BeautifulSoup
 
 
 class BillingApiError(Exception):
@@ -116,7 +117,7 @@ def parse_nightscout_accounts(raw: str | list[dict[str, Any]] | None) -> list[Ni
 
 class JinoDomainsClient:
     CP_URL = "https://cp.jino.ru/"
-    GRAPHQL_URL = "https://graphql.jino.ru/user/"
+    GRAPHQL_URL = "https://graphql2.jino.ru/user/"
     REFERER = "https://cp.jino.ru/"
 
     LIST_DOMAINS_QUERY = """
@@ -292,66 +293,92 @@ class JinoDomainsClient:
         return False
 
     def authenticate(self) -> None:
+        try:
+            self._authenticate_nuxt()
+        except requests.RequestException as err:
+            status = err.response.status_code if err.response is not None else None
+            raise BillingApiError(
+                f"Jino authentication HTTP/network error ({status or type(err).__name__})"
+            ) from None
+        except (ValueError, TypeError, KeyError) as err:
+            raise BillingApiError("Jino authentication response format changed") from None
+
+    def _authenticate_nuxt(self) -> None:
         login_url, html_text = self._get_login_page()
+        parsed = urlparse(login_url)
+        if parsed.scheme != "https" or parsed.hostname != "auth.jino.ru":
+            raise BillingApiError("Jino unexpected login host")
+        script = BeautifulSoup(html_text, "html.parser").find("script", id="__NUXT_DATA__")
+        if script is None:
+            raise BillingApiError("Jino Nuxt login data not found")
+        data = json.loads(script.get_text())
+        if not isinstance(data, list):
+            raise BillingApiError("Jino unexpected Nuxt data format")
 
-        action = self._extract_form_action(html_text, login_url)
+        def resolve(ref):
+            if type(ref) is int:
+                return data[ref] if 0 <= ref < len(data) else None
+            return ref
 
-        payload = self._extract_inputs_from_html(html_text)
-        payload.update(self._extract_data_form_payload(html_text))
-
-        if "username" in payload:
-            payload["username"] = self._credentials.login
-        elif "login" in payload:
-            payload["login"] = self._credentials.login
-        elif "email" in payload:
-            payload["email"] = self._credentials.login
-        else:
-            raise BillingApiError(
-                f"Jino login field not found. "
-                f"Login URL: {login_url}. Action: {action}. Keys: {list(payload.keys())}"
-            )
-
-        if "password" in payload:
-            payload["password"] = self._credentials.password
-        elif "passwd" in payload:
-            payload["passwd"] = self._credentials.password
-        else:
-            raise BillingApiError(
-                f"Jino password field not found. "
-                f"Login URL: {login_url}. Action: {action}. Keys: {list(payload.keys())}"
-            )
-
-        parsed_action = urlparse(action)
-        origin = f"{parsed_action.scheme}://{parsed_action.netloc}"
-
+        config = next((item for item in data if isinstance(item, dict)
+                       and "csrf" in item and "ticket" in item), None)
+        if config is None:
+            raise BillingApiError("Jino login configuration not found")
+        csrf = resolve(config["csrf"])
+        ticket = resolve(config["ticket"])
+        captcha = resolve(config.get("captcha"))
+        if not isinstance(csrf, str) or not csrf or not isinstance(ticket, str) or not ticket:
+            raise BillingApiError("Jino missing CSRF or ticket")
+        if captcha is not None:
+            raise BillingApiError("Jino CAPTCHA requires browser interaction")
         response = self._session.post(
-            action,
-            data=payload,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": origin,
-                "Referer": login_url,
-            },
-            timeout=self._timeout,
-            allow_redirects=True,
+            "https://auth.jino.ru/api/login",
+            json={"r": ticket, "login": self._credentials.login,
+                  "password": self._credentials.password},
+            headers={"Accept": "application/json", "Content-Type": "application/json",
+                     "Origin": "https://auth.jino.ru", "Referer": login_url,
+                     "x-csrf-token": csrf},
+            timeout=self._timeout, allow_redirects=False,
         )
         response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise BillingApiError("Jino unexpected login response")
+        if result.get("error") or not result.get("redirect"):
+            raise BillingApiError("Jino login rejected or additional verification required")
+        redirect = urljoin(login_url, result["redirect"])
+        # Follow only the expected HTTPS authorization hosts.
+        for _ in range(12):
+            parsed = urlparse(redirect)
+            if parsed.scheme != "https" or parsed.hostname not in (
+                "auth.jino.ru", "login2.jino.ru", "cp.jino.ru", "login.jino.ru"
+            ):
+                raise BillingApiError("Jino unexpected authorization redirect")
+            response = self._session.get(redirect, timeout=self._timeout, allow_redirects=False)
+            response.raise_for_status()
+            if response.is_redirect:
+                redirect = urljoin(response.url, response.headers["Location"])
+                continue
+            break
+        else:
+            raise BillingApiError("Jino too many authorization redirects")
+        if not self._session.cookies.get("jino_logged_in", domain="cp.jino.ru"):
+            raise BillingApiError("Jino authenticated session not created")
+        self._get_access_token()
 
-        # Jino authenticates GraphQL requests using the session cookies
-        # created during the OIDC/PKCE login flow. The jino_access cookie
-        # must not be sent as an Authorization: Bearer token.
-        if not self._session.cookies.get("jino_logged_in"):
-            cookie_names = [cookie.name for cookie in self._session.cookies]
-            raise BillingApiError(
-                f"Jino authentication did not create an authenticated session. "
-                f"Final URL: {response.url}. "
-                f"Cookies: {cookie_names}"
-            )
+    def _get_access_token(self) -> str:
+        token = next((cookie.value for cookie in self._session.cookies
+                      if cookie.name == "jino_access"
+                      and cookie.domain.lstrip(".") == "cp.jino.ru"), None)
+        if not token:
+            raise BillingApiError("Jino access token not found")
+        return token
 
     def _build_headers(self) -> dict[str, str]:
         return {
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._get_access_token()}",
             "Origin": "https://cp.jino.ru",
             "Referer": self.REFERER,
         }
@@ -378,12 +405,15 @@ class JinoDomainsClient:
                     headers=self._build_headers(),
                     json=payload,
                     timeout=self._timeout,
+                    allow_redirects=False,
                 )
+                if response.is_redirect:
+                    raise BillingApiError("Jino unexpected GraphQL redirect")
                 response.raise_for_status()
 
                 data = response.json()
                 if data.get("errors"):
-                    raise BillingApiError(json.dumps(data["errors"], ensure_ascii=False))
+                    raise BillingApiError("Jino GraphQL returned errors")
 
                 return data
 
@@ -395,19 +425,21 @@ class JinoDomainsClient:
                 last_error = err
 
                 if not self._is_retryable_error(err):
-                    raise
+                    raise BillingApiError("Jino GraphQL HTTP/network error") from None
 
                 if attempt < 2:
                     time.sleep(attempt + 1)
 
         if last_error is not None:
-            raise last_error
+            raise BillingApiError("Jino GraphQL unavailable after retries") from None
 
         raise BillingApiError("Jino GraphQL request failed without details")
 
     def get_balance_info(self) -> dict[str, Any]:
         result = self._gql(self.BALANCE_QUERY, operation_name="GetBalance")
         me = result["data"]["me"]
+        if not isinstance(me, dict) or me.get("funds") is None:
+            raise BillingApiError("Jino GraphQL account data unavailable")
         billing = me.get("billingData") or {}
 
         expire_date = normalize_date(billing.get("expirationDate"))
