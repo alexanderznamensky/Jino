@@ -583,119 +583,81 @@ class NightscoutEasyClient:
         response.raise_for_status()
         return response.url, response.text
 
-    @staticmethod
-    def _extract_form_action(html_text: str, base_url: str) -> str:
-        match = re.search(
-            r'<form[^>]*action=["\']([^"\']+)["\']',
-            html_text,
-            re.IGNORECASE | re.DOTALL,
-        )
-
-        if not match:
-            return base_url
-
-        action = html.unescape(match.group(1).strip())
-        return urljoin(base_url, action)
-
-    @staticmethod
-    def _extract_inputs_from_html(html_text: str) -> dict[str, str]:
-        payload: dict[str, str] = {}
-
-        input_pattern = re.compile(r"<input\b([^>]*)>", re.IGNORECASE | re.DOTALL)
-        attr_pattern = re.compile(
-            r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*["\']([^"\']*)["\']',
-            re.IGNORECASE | re.DOTALL,
-        )
-
-        for input_match in input_pattern.finditer(html_text):
-            attrs_raw = input_match.group(1)
-            attrs = {k.lower(): html.unescape(v) for k, v in attr_pattern.findall(attrs_raw)}
-
-            name = attrs.get("name")
-            if not name:
-                continue
-
-            payload[name] = attrs.get("value", "")
-
-        return payload
-
-    @staticmethod
-    def _extract_data_form_payload(html_text: str) -> dict[str, str]:
-        payload: dict[str, str] = {}
-
-        match = re.search(
-            r'data-form=["\']([^"\']+)["\']',
-            html_text,
-            re.IGNORECASE | re.DOTALL,
-        )
-        if not match:
-            return payload
-
-        raw_data_form = html.unescape(match.group(1))
-
-        try:
-            data_form = json.loads(raw_data_form)
-        except json.JSONDecodeError:
-            return payload
-
-        for field in data_form.get("fields", []):
-            name = field.get("name")
-            if not name:
-                continue
-            payload[name] = field.get("value") if field.get("value") is not None else ""
-
-        return payload
-
     def authenticate(self) -> None:
+        """Authenticate through Nuxt and complete Keycloak redirects."""
+        self._session.cookies.clear()
+        self._accounts_cache = None
+        self._current_account_cache = None
+        self._prices_cache.clear()
+        self._current_cp_url = None
+        try:
+            self._authenticate_nuxt()
+        except requests.RequestException as err:
+            status = err.response.status_code if err.response is not None else None
+            raise BillingApiError(
+                f"Nightscout authentication HTTP/network error ({status or type(err).__name__})"
+            ) from None
+        except (ValueError, TypeError, KeyError, AttributeError) as err:
+            raise BillingApiError("Nightscout authentication response format changed") from None
+
+    def _authenticate_nuxt(self) -> None:
         login_url, html_text = self._get_login_page()
+        parsed = urlparse(login_url)
+        if parsed.scheme != "https" or parsed.hostname != "auth.nightscout-easy.ru":
+            raise BillingApiError("Nightscout unexpected login host")
+        script = BeautifulSoup(html_text, "html.parser").find("script", id="__NUXT_DATA__")
+        if script is None:
+            raise BillingApiError("Nightscout Nuxt login data not found")
+        data = json.loads(script.get_text())
+        if not isinstance(data, list):
+            raise BillingApiError("Nightscout unexpected Nuxt data format")
 
-        action = self._extract_form_action(html_text, login_url)
-        payload = self._extract_inputs_from_html(html_text)
-        payload.update(self._extract_data_form_payload(html_text))
+        def resolve(ref):
+            if type(ref) is int:
+                return data[ref] if 0 <= ref < len(data) else None
+            return ref
 
-        if "login" in payload:
-            payload["login"] = self._account.login
-        elif "username" in payload:
-            payload["username"] = self._account.login
-        elif "email" in payload:
-            payload["email"] = self._account.login
-        else:
-            raise BillingApiError(f"Nightscout login field not found. Keys: {list(payload.keys())}")
-
-        if "password" in payload:
-            payload["password"] = self._account.password
-        elif "passwd" in payload:
-            payload["passwd"] = self._account.password
-        else:
-            raise BillingApiError(f"Nightscout password field not found. Keys: {list(payload.keys())}")
-
-        csrftoken = self._session.cookies.get("csrftoken")
-        if csrftoken and "csrfmiddlewaretoken" not in payload:
-            payload["csrfmiddlewaretoken"] = csrftoken
-
-        parsed_action = urlparse(action)
-        origin = f"{parsed_action.scheme}://{parsed_action.netloc}"
-
+        config = next((item for item in data if isinstance(item, dict)
+                       and "csrf" in item and "ticket" in item), None)
+        if config is None:
+            raise BillingApiError("Nightscout login configuration not found")
+        csrf = resolve(config["csrf"])
+        ticket = resolve(config["ticket"])
+        if not isinstance(csrf, str) or not csrf or not isinstance(ticket, str) or not ticket:
+            raise BillingApiError("Nightscout missing CSRF or ticket")
+        if resolve(config.get("captcha")) is not None:
+            raise BillingApiError("Nightscout CAPTCHA requires browser interaction")
         response = self._session.post(
-            action,
-            data=payload,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": origin,
-                "Referer": login_url,
-            },
-            timeout=self._timeout,
-            allow_redirects=True,
+            f"{self.AUTH_BASE}/api/login",
+            json={"r": ticket, "login": self._account.login, "password": self._account.password},
+            headers={"Accept": "application/json", "Content-Type": "application/json",
+                     "Origin": self.AUTH_BASE, "Referer": login_url, "x-csrf-token": csrf},
+            timeout=self._timeout, allow_redirects=False,
         )
         response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get("error") or not isinstance(result.get("redirect"), str) or not result["redirect"]:
+            raise BillingApiError("Nightscout login rejected or additional verification required")
+        redirect = urljoin(login_url, result["redirect"])
+        for _ in range(20):
+            parsed = urlparse(redirect)
+            if parsed.scheme != "https" or parsed.hostname not in (
+                "cp.nightscout-easy.ru", "auth.nightscout-easy.ru", "login2.jino.ru",
+                "login.jino.ru", "auth.jino.ru",
+            ) or parsed.username or parsed.password or parsed.port not in (None, 443):
+                raise BillingApiError("Nightscout unexpected authorization redirect")
+            response = self._session.get(redirect, timeout=self._timeout, allow_redirects=False)
+            response.raise_for_status()
+            if response.is_redirect:
+                redirect = urljoin(response.url, response.headers["Location"])
+                continue
+            break
+        else:
+            raise BillingApiError("Nightscout too many authorization redirects")
+        if urlparse(response.url).hostname != "cp.nightscout-easy.ru":
+            raise BillingApiError("Nightscout authorization did not return to control panel")
         self._current_cp_url = response.url
-
-        try:
-            self._get_bearer_token()
-        except BillingApiError as err:
-            raise BillingApiError(
-                f"Nightscout auth succeeded without bearer token. Final URL: {self._current_cp_url}"
-            ) from err
+        self._get_bearer_token()
 
     @staticmethod
     def extract_account_slug(url: str) -> str | None:
@@ -726,23 +688,15 @@ class NightscoutEasyClient:
         return None
 
     def _get_bearer_token(self) -> str:
-        possible_cookie_names = [
-            "auth._token.keycloak",
-            "auth._token",
-            "token",
-            "access_token",
-        ]
-
-        for name in possible_cookie_names:
-            token = self._session.cookies.get(name)
-            if token:
-                return token
-
         for cookie in self._session.cookies:
-            cname = cookie.name.lower()
-            if "token" in cname or "keycloak" in cname:
-                return cookie.value
-
+            if (cookie.name == "auth._token.keycloak"
+                    and cookie.domain.lstrip(".") == "cp.nightscout-easy.ru"
+                    and not cookie.is_expired() and cookie.value):
+                token = cookie.value.strip()
+                if token.lower().startswith("bearer "):
+                    token = token[7:].strip()
+                if token.count(".") == 2 and all(token.split(".")):
+                    return token
         raise BillingApiError("Nightscout bearer token not found in session cookies")
 
     def _gql(
